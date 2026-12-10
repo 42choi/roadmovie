@@ -119,6 +119,7 @@
   </div>
   <div id="bar"><div></div></div>
   <div id="progText"></div>
+  <div id="diag" style="font-size:11px;color:#636366;text-align:center;word-break:break-all;max-width:90%"></div>
   <video id="resultVideo" playsinline controls style="display:none"></video>
   <div class="row" id="resultBtns" style="display:none">
     <button class="btn primary" id="saveBtn">사진 앱에 저장 / 공유</button>
@@ -137,7 +138,7 @@ const SEG = 1.0;            // 최종 영상에 쓸 클립 길이(초)
 const TITLE_MS = 4000;      // 영상 맨 뒤 날짜 표시 장면 길이(ms)
 const CLIP_TIMEOUT_MS = 5000; // 클립 하나를 읽거나 재생할 때 기다리는 최대 시간 — 넘으면 그 클립은 건너뜀
 const STALL_MS = 600;       // 재생 중 화면이 이 시간 넘게 멈춰 있으면 그 클립은 거기서 끝냄(멈춘 화면이 녹화되지 않게)
-const APP_VERSION = 'v15';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
+const APP_VERSION = 'v16';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
 
 const $ = id => document.getElementById(id);
 const preview = $('preview'), camMsg = $('camMsg'), shutter = $('shutter'), ring = $('ring');
@@ -322,7 +323,7 @@ $('resetBtn').onclick = async () => {
 $('makeBtn').onclick = () => {
   if (clips.length < TARGET && !confirm(`아직 ${clips.length}개예요. 지금 있는 클립으로 만들까요?`)) return;
   $('makeSetup').style.display = 'flex';
-  $('bar').style.display = 'none'; $('progText').textContent = '';
+  $('bar').style.display = 'none'; $('progText').textContent = ''; $('diag').textContent = '';
   $('resultVideo').style.display = 'none'; $('resultBtns').style.display = 'none';
   $('makeView').classList.add('show');
 };
@@ -364,6 +365,18 @@ function loadInto(v, c) {
     if (old) URL.revokeObjectURL(old);
   });
 }
+// 클립을 읽고 시작 지점(SKIP)까지 미리 맞춰 둠 → 다음 클립으로 넘어갈 때 play()만 하면 되어 끊김이 짧아짐
+async function prepare(v, c) {
+  if (!await loadInto(v, c)) return false;
+  await new Promise(r => {
+    const t = setTimeout(r, CLIP_TIMEOUT_MS);
+    v.onseeked = () => { clearTimeout(t); v.onseeked = null; r(); };
+    v.currentTime = SKIP;
+  });
+  return true;
+}
+// canvas에 새로 그린 뒤 녹화기에 "새 화면 있음"을 직접 알림(지원하는 경우)
+let pushFrame = () => {};
 function drawCover(g, v, W, H) {
   const vw = v.videoWidth, vh = v.videoHeight;
   if (!vw || !vh) return;
@@ -398,27 +411,35 @@ function markFrameChanged(g, W, H, n) {
   g.fillStyle = (n % 2) ? 'rgba(0,0,0,0.01)' : 'rgba(255,255,255,0.01)';
   g.fillRect(W - 2, H - 2, 2, 2);
 }
-// 클립 하나를 재생하며 canvas에 그림. 녹화에 들어간 새 화면(프레임) 수를 돌려줌(0이면 사실상 건너뜀).
-function playSegment(v, g, W, H, rec, audio) {
+// 클립 하나를 재생하며 canvas에 그림(이미 SKIP 위치로 맞춰져 있음). 새 화면(프레임) 수를 돌려줌.
+// 녹화기는 멈추지 않고 계속 녹화함 — 아이폰에서 pause/resume을 12번쯤 반복하면 영상이 멈추고 소리만 녹화되는 문제가 있었음.
+function playSegment(v, g, W, H, audio) {
   return new Promise(async res => {
-    let started = false, done = false, src = null, frames = 0, lastT = -1;
+    let done = false, began = false, src = null, frames = 0, lastT = -1;
     let lastFrame = performance.now() + 1000;   // 첫 화면이 나올 때까지 1초 더 여유
-    const canPause = typeof rec.pause === 'function';
     const useRVFC = typeof v.requestVideoFrameCallback === 'function';
-    // 재생이 멈추거나 끝 신호가 안 와도 일정 시간이 지나면 다음 클립으로 넘어감
     const guard = setTimeout(() => finish(), CLIP_TIMEOUT_MS);
     const finish = () => {
       if (done) return; done = true; clearTimeout(guard); v.pause();
       if (src) { try { src.stop(); } catch (e) {} }
-      if (canPause && rec.state === 'recording') rec.pause();
       res(frames);
     };
-    // 새 화면이 실제로 나올 때마다 기록(시간만 흐르고 화면은 안 나오는 경우를 잡기 위해)
+    const startAudio = () => {
+      began = true;
+      if (!audio || !audio.buf) return;
+      try {
+        src = audio.ctx.createBufferSource();
+        src.buffer = audio.buf;
+        src.connect(audio.dest);
+        const off = Math.min(v.currentTime, Math.max(0, audio.buf.duration - 0.01));
+        src.start(0, off, SEG);
+      } catch (e) { src = null; }
+    };
     if (useRVFC) {
       const onFrame = () => {
         if (done) return;
-        lastFrame = performance.now();
-        if (started) frames++;
+        lastFrame = performance.now(); frames++;
+        if (!began) startAudio();
         v.requestVideoFrameCallback(onFrame);
       };
       v.requestVideoFrameCallback(onFrame);
@@ -426,28 +447,13 @@ function playSegment(v, g, W, H, rec, audio) {
     const tick = () => {
       if (done) return;
       const t = v.currentTime, now = performance.now();
-      if (!useRVFC && t !== lastT) { lastT = t; lastFrame = now; if (started) frames++; }
-      // 새 화면이 STALL_MS 넘게 안 나오면 여기서 끝냄 → 멈춘 화면이 녹화되지 않음
-      if (now - lastFrame > STALL_MS) return finish();
-      drawCover(g, v, W, H);
-      if (!started && t >= SKIP) {
-        started = true;
-        if (canPause && rec.state === 'paused') rec.resume();
-        if (audio && audio.buf) {
-          try {
-            src = audio.ctx.createBufferSource();
-            src.buffer = audio.buf;
-            src.connect(audio.dest);
-            const off = Math.min(t, Math.max(0, audio.buf.duration - 0.01));
-            src.start(0, off, SEG);
-          } catch (e) { src = null; }
-        }
-      }
+      if (!useRVFC && t !== lastT) { lastT = t; lastFrame = now; frames++; if (!began) startAudio(); }
+      if (now - lastFrame > STALL_MS) return finish();   // 새 화면이 안 나오면 끝냄
+      drawCover(g, v, W, H); pushFrame();
       if (t >= SKIP + SEG || v.ended) return finish();
       requestAnimationFrame(tick);
     };
     v.onended = finish;
-    v.currentTime = 0;
     try { await v.play(); } catch (e) { return finish(); }
     requestAnimationFrame(tick);
   });
@@ -456,6 +462,7 @@ function playSegment(v, g, W, H, rec, audio) {
 $('startMake').onclick = async () => {
   busy = true; stopCam();
   acquireWakeLock();
+  let diag = [], trackInfo = '-', chunkInfo = '-';
   // 오디오 컨텍스트는 버튼을 누른 순간(사용자 동작) 안에서 만들어야 iOS에서 동작함
   let actx = null;
   try {
@@ -475,6 +482,8 @@ $('startMake').onclick = async () => {
   try {
     const list = clips.slice(0, TARGET);
     const cs = canvas.captureStream(30);
+    const vtrack = cs.getVideoTracks()[0];
+    pushFrame = (vtrack && typeof vtrack.requestFrame === 'function') ? () => { try { vtrack.requestFrame(); } catch (e) {} } : () => {};
     const tracks = [...cs.getVideoTracks()];
 
     // 각 클립의 소리 미리 풀어두기
@@ -495,32 +504,31 @@ $('startMake').onclick = async () => {
     rec.ondataavailable = e => e.data && e.data.size && chunks.push(e.data);
     const stopped = new Promise(r => rec.onstop = r);
 
-    // 재생기 2개를 번갈아 사용: 하나가 재생하는 동안 다른 하나에 다음 클립을 미리 읽어 둠
+    // 재생기 2개를 번갈아 사용: 하나가 재생하는 동안 다른 하나에 다음 클립을 미리 읽고 시작 지점까지 맞춰 둠
     const pool = [makeVideo(), makeVideo()];
     let ci = 0;
-    let curOk = await loadInto(pool[0], list[0]);
-    if (curOk) drawCover(g, pool[0], W, H);
-    rec.start();
-    if (typeof rec.pause === 'function') rec.pause();
+    let curOk = await prepare(pool[0], list[0]);
+    if (curOk) { drawCover(g, pool[0], W, H); pushFrame(); }
+    rec.start(1000);   // 녹화는 끝날 때까지 멈추지 않음(1초마다 데이터를 받아 둠)
 
     let used = 0, skipped = 0;
+    diag = [];
     for (let i = 0; i < list.length; i++) {
       prog.textContent = `합치는 중… ${i + 1} / ${list.length}\n화면을 끄지 말고, 다른 앱으로 가지 말고 기다려 주세요`;
       bar.style.width = `${(i / list.length) * 100}%`;
       const cur = pool[ci], nxt = pool[1 - ci];
-      const nextP = i + 1 < list.length ? loadInto(nxt, list[i + 1]) : null;
+      const nextP = i + 1 < list.length ? prepare(nxt, list[i + 1]) : null;
       if (curOk) {
-        const frames = await playSegment(cur, g, W, H, rec, dest ? { ctx: actx, dest, buf: bufs[i] } : null);
+        const frames = await playSegment(cur, g, W, H, dest ? { ctx: actx, dest, buf: bufs[i] } : null);
+        diag.push(frames);
         if (frames > 0) used++; else skipped++;
       } else {
-        skipped++;
+        diag.push('x'); skipped++;
       }
-      cur.pause();
       if (nextP) { curOk = await nextP; ci = 1 - ci; }
     }
     pool.forEach(releaseVideo);
     if (!used) throw new Error('읽을 수 있는 클립이 하나도 없어요');
-    if (rec.state === 'paused') rec.resume();
 
     const titleLines = [fmtDateTime(list[0].createdAt), `~ ${fmtDateTime(list[list.length - 1].createdAt)}`];
     prog.textContent = '날짜 장면 녹화 중…';
@@ -534,7 +542,7 @@ $('startMake').onclick = async () => {
         if (elapsed < TITLE_FADE_MS) alpha = elapsed / TITLE_FADE_MS;
         else if (elapsed > TITLE_MS - TITLE_FADE_MS) alpha = Math.max(0, (TITLE_MS - elapsed) / TITLE_FADE_MS);
         drawTitleCard(g, W, H, titleLines, alpha);
-        markFrameChanged(g, W, H, n++);
+        markFrameChanged(g, W, H, n++); pushFrame();
         if (elapsed >= TITLE_MS) return res();
         requestAnimationFrame(tick);
       };
@@ -542,7 +550,9 @@ $('startMake').onclick = async () => {
     });
 
     await sleep(100);
+    trackInfo = vtrack ? `${vtrack.readyState}${vtrack.muted ? '·muted' : ''}` : '-';
     rec.stop(); await stopped;
+    chunkInfo = `${chunks.length}조각 ${(chunks.reduce((a, c) => a + c.size, 0) / 1e6).toFixed(1)}MB`;
 
     const blob = new Blob(chunks, { type: rec.mimeType || MIME || 'video/mp4' });
     const d = new Date();
@@ -558,6 +568,8 @@ $('startMake').onclick = async () => {
     prog.textContent = '합치기에 실패했어요: ' + e.message;
     $('resultBtns').style.display = 'flex';
   }
+  // 진단 정보: 클립별 새 화면 수(정상이면 25~30), x는 못 읽은 클립. 문제가 생기면 이 줄을 캡처해서 알려 주면 됨
+  $('diag').textContent = `진단 ${APP_VERSION} · 화면 수 [${diag.join(' ')}] · 영상트랙 ${trackInfo} · ${chunkInfo} · ${MIME || '기본형식'}`;
   if (actx) actx.close().catch(() => {});
   releaseWakeLock();
   busy = false;
