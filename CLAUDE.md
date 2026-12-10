@@ -31,6 +31,9 @@
 ## 현재 구현 (index.html + mp4-muxer.js)
 - 촬영: getUserMedia(후면 카메라 기본, 마이크 켜기/끄기 토글) → MediaRecorder로 1.3초 녹화(REC_MS) → IndexedDB 저장, 썸네일 jpeg 저장.
   - 촬영 버튼(#shutter)의 녹화 진행 링(SVG)은 top/left 50% + transform으로 버튼 중앙 정렬.
+- 카메라 앱으로 찍기(#camAppBtn → #camInput, accept=video/* capture=environment): 아이폰 기본 카메라가 열려 손떨림 보정된 영상을 찍음.
+  가져올 때 길이를 읽어 가운데 1초의 시작 지점을 startAt으로 저장(imported: true). 합칠 때 clipStart(c)로 클립별 시작 지점을 씀(앱에서 찍은 클립은 SKIP).
+  200MB 넘는 영상은 거부. 웹 카메라에는 손떨림 보정을 켤 방법이 없음.
 - 클립 목록(#strip): 세로 모드는 8열 x 3줄 그리드(24칸). 가로 모드(@media orientation: landscape)는 헤더를 줄이고 가로 스크롤 한 줄로 바꿔 카메라 화면이 보이게 함.
 - 합치기 방식 2가지($('startMake').onclick):
   - WebCodecs 방식(mergeWebCodecs, iOS 26+): requestVideoFrameCallback으로 클립의 화면마다 mediaTime 기준 시각을 붙여 VideoEncoder에 넣음(실시간 녹화가 아니라 시간이 정확함).
@@ -53,6 +56,7 @@
 - 출력 비율: 세로 1080x1920 / 가로 1920x1080 선택, cover 방식으로 잘라 맞춤.
 
 ## 작업 이력 (최신이 위)
+- v20: "📹 카메라 앱으로 찍기" 버튼 추가 — 웹 카메라(getUserMedia)는 손떨림 보정이 안 되어서, 아이폰 기본 카메라(<input capture>)로 찍어 가져오는 방법을 추가. 가져온 영상은 가운데 1초(startAt)를 사용
 - v19: MediaRecorder로 만든 파일이 계속 중간에 멈춤(v17 진단: 클립 24개 모두 정상으로 그려지고 녹화기도 끝까지 live였는데도 멈춤) → WebCodecs 방식 추가.
   클립 화면마다 정확한 시각을 붙여 VideoEncoder(H.264)에 넣고, 소리는 OfflineAudioContext로 미리 섞어 AudioEncoder(AAC)로, mp4-muxer로 묶음.
   iOS 26 미만(AudioEncoder 없음)이면 예전 MediaRecorder 방식으로 자동 전환. 진단 줄에 어떤 방식이 쓰였는지 표시.
