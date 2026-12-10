@@ -129,6 +129,7 @@
 </div>
 
 <!-- 합치기용 숨김 요소 -->
+<script src="mp4-muxer.js"></script>
 <canvas id="canvas" style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:0"></canvas>
 
 <script>
@@ -139,7 +140,7 @@ const SEG = 1.0;            // 최종 영상에 쓸 클립 길이(초)
 const TITLE_MS = 4000;      // 영상 맨 뒤 날짜 표시 장면 길이(ms)
 const CLIP_TIMEOUT_MS = 5000; // 클립 하나를 읽거나 재생할 때 기다리는 최대 시간 — 넘으면 그 클립은 건너뜀
 const STALL_MS = 600;       // 재생 중 화면이 이 시간 넘게 멈춰 있으면 그 클립은 거기서 끝냄(멈춘 화면이 녹화되지 않게)
-const APP_VERSION = 'v18';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
+const APP_VERSION = 'v19';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
 
 const $ = id => document.getElementById(id);
 const preview = $('preview'), camMsg = $('camMsg'), shutter = $('shutter'), ring = $('ring');
@@ -376,8 +377,6 @@ async function prepare(v, c) {
   });
   return true;
 }
-// canvas에 새로 그린 뒤 녹화기에 "새 화면 있음"을 직접 알림(지원하는 경우)
-let pushFrame = () => {};
 function drawCover(g, v, W, H) {
   const vw = v.videoWidth, vh = v.videoHeight;
   if (!vw || !vh) return;
@@ -450,7 +449,7 @@ function playSegment(v, g, W, H, audio) {
       const t = v.currentTime, now = performance.now();
       if (!useRVFC && t !== lastT) { lastT = t; lastFrame = now; frames++; if (!began) startAudio(); }
       if (now - lastFrame > STALL_MS) return finish();   // 새 화면이 안 나오면 끝냄
-      drawCover(g, v, W, H); pushFrame();
+      drawCover(g, v, W, H);
       if (t >= SKIP + SEG || v.ended) return finish();
       requestAnimationFrame(tick);
     };
@@ -460,10 +459,228 @@ function playSegment(v, g, W, H, audio) {
   });
 }
 
+/* ---------- 합치기: WebCodecs 방식 (iOS 26+) ----------
+   실시간 녹화(MediaRecorder) 대신, 클립의 각 화면에 정확한 시각을 붙여 인코더에 직접 넣고 mp4로 묶는다.
+   아이폰 MediaRecorder로 만든 파일은 중간부터 화면이 멈추고 소리만 나는 문제가 있었음(v13~v17에서 확인). */
+const FPS = 30;
+function canUseWebCodecs() {
+  return typeof VideoEncoder === 'function' && typeof VideoFrame === 'function' &&
+    typeof Mp4Muxer !== 'undefined' && 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+}
+async function pickVideoConfig(W, H) {
+  for (const codec of ['avc1.640028', 'avc1.4d0028', 'avc1.640033', 'avc1.42E028']) {
+    for (const extra of [{ avc: { format: 'avc' } }, {}]) {
+      const cfg = { codec, width: W, height: H, bitrate: 12e6, framerate: FPS, ...extra };
+      try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) return cfg; } catch (e) {}
+    }
+  }
+  return null;
+}
+async function pickAudioConfig(sr) {
+  if (typeof AudioEncoder !== 'function' || typeof AudioData !== 'function') return null;
+  const cfg = { codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: 2, bitrate: 192000 };
+  try { if ((await AudioEncoder.isConfigSupported(cfg)).supported) return cfg; } catch (e) {}
+  return null;
+}
+// AAC-LC 스테레오 설정값(AudioSpecificConfig). Safari AudioEncoder가 틀린 값을 주는 버그가 있어 직접 만든다.
+function aacConfig(sr) {
+  const idx = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000].indexOf(sr);
+  return new Uint8Array([(2 << 3) | (idx >> 1), ((idx & 1) << 7) | (2 << 3)]);
+}
+// 클립 하나를 재생하면서, 새 화면이 나올 때마다 (클립 안의 시각 기준으로) 인코더에 넣음
+function encodeClip(v, g, W, H, emit, base) {
+  return new Promise(async res => {
+    let done = false, frames = 0, lastFrame = performance.now() + 1000;
+    const finish = () => { if (done) return; done = true; clearTimeout(guard); clearInterval(watch); v.pause(); res(frames); };
+    const guard = setTimeout(finish, CLIP_TIMEOUT_MS);
+    const watch = setInterval(() => { if (performance.now() - lastFrame > STALL_MS) finish(); }, 100);
+    const onFrame = (now, meta) => {
+      if (done) return;
+      lastFrame = performance.now();
+      const mt = meta.mediaTime;
+      if (mt >= SKIP + SEG - 0.001) return finish();
+      drawCover(g, v, W, H);
+      if (emit(base + Math.max(0, mt - SKIP))) frames++;
+      v.requestVideoFrameCallback(onFrame);
+    };
+    v.requestVideoFrameCallback(onFrame);
+    v.onended = finish;
+    try { await v.play(); } catch (e) { finish(); }
+  });
+}
+async function mergeWebCodecs(list, W, H, canvas, g, bufs, titleLines, prog, bar) {
+  const SR = 48000;
+  const vcfg = await pickVideoConfig(W, H);
+  if (!vcfg) return null;
+  const hasAudio = bufs.some(b => b);
+  const acfg = hasAudio ? await pickAudioConfig(SR) : null;
+  if (hasAudio && !acfg) return null;   // 소리를 만들 수 없으면 예전 방식으로
+
+  const muxer = new Mp4Muxer.Muxer({
+    target: new Mp4Muxer.ArrayBufferTarget(),
+    video: { codec: 'avc', width: W, height: H, frameRate: FPS },
+    audio: acfg ? { codec: 'aac', numberOfChannels: 2, sampleRate: SR } : undefined,
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset'
+  });
+  let encErr = null;
+  const venc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { encErr = e; } });
+  venc.configure(vcfg);
+  let lastTs = -1, nFrames = 0;
+  const emit = sec => {
+    const ts = Math.round(sec * 1e6);
+    if (ts <= lastTs || venc.state !== 'configured') return false;
+    lastTs = ts;
+    const f = new VideoFrame(canvas, { timestamp: ts, duration: Math.round(1e6 / FPS) });
+    venc.encode(f, { keyFrame: nFrames % FPS === 0 });
+    f.close(); nFrames++;
+    return true;
+  };
+  const drain = async () => { while (venc.encodeQueueSize > 4) await sleep(5); };
+
+  // 1) 클립들
+  const pool = [makeVideo(), makeVideo()];
+  let ci = 0, base = 0, used = 0, skipped = 0;
+  const diag = [], placed = [];
+  let curOk = await prepare(pool[0], list[0]);
+  for (let i = 0; i < list.length; i++) {
+    prog.textContent = `합치는 중… ${i + 1} / ${list.length}\n화면을 끄지 말고, 다른 앱으로 가지 말고 기다려 주세요`;
+    bar.style.width = `${(i / list.length) * 90}%`;
+    const cur = pool[ci], nxt = pool[1 - ci];
+    const nextP = i + 1 < list.length ? prepare(nxt, list[i + 1]) : null;
+    let frames = 0;
+    if (curOk) frames = await encodeClip(cur, g, W, H, emit, base);
+    diag.push(curOk ? frames : 'x');
+    if (frames > 0) { placed.push({ buf: bufs[i], at: base }); base += SEG; used++; } else skipped++;
+    if (encErr) throw encErr;
+    await drain();
+    if (nextP) { curOk = await nextP; ci = 1 - ci; }
+  }
+  pool.forEach(releaseVideo);
+  if (!used) throw new Error('읽을 수 있는 클립이 하나도 없어요');
+
+  // 2) 날짜 장면 — 실시간이 아니라 화면을 한 장씩 만들어 넣음
+  prog.textContent = '날짜 장면 만드는 중…';
+  const FADE = 300, nT = Math.round(TITLE_MS / 1000 * FPS);
+  for (let k = 0; k <= nT; k++) {
+    const el = k * 1000 / FPS;
+    let alpha = 1;
+    if (el < FADE) alpha = el / FADE; else if (el > TITLE_MS - FADE) alpha = Math.max(0, (TITLE_MS - el) / FADE);
+    drawTitleCard(g, W, H, titleLines, alpha);
+    emit(base + el / 1000);
+    await drain();
+  }
+  const total = base + TITLE_MS / 1000;
+
+  // 3) 소리 — 클립별 소리를 영상과 같은 위치에 미리 섞은 뒤 AAC로 인코딩
+  if (acfg) {
+    prog.textContent = '소리 만드는 중…';
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const off = new OAC(2, Math.ceil(total * SR), SR);
+    for (const p of placed) {
+      if (!p.buf) continue;
+      const s = off.createBufferSource();
+      s.buffer = p.buf; s.connect(off.destination);
+      s.start(p.at, Math.min(SKIP, Math.max(0, p.buf.duration - 0.01)), SEG);
+    }
+    const mix = await off.startRendering();
+    const asc = aacConfig(SR);
+    const aenc = new AudioEncoder({
+      output: (c, m) => {
+        if (m && m.decoderConfig) m = { ...m, decoderConfig: { ...m.decoderConfig, description: asc } };
+        muxer.addAudioChunk(c, m);
+      },
+      error: e => { encErr = e; }
+    });
+    aenc.configure(acfg);
+    const L = mix.getChannelData(0), R = mix.getChannelData(1), STEP = 4096;
+    for (let pos = 0; pos < mix.length; pos += STEP) {
+      const n = Math.min(STEP, mix.length - pos);
+      const data = new Float32Array(n * 2);
+      data.set(L.subarray(pos, pos + n), 0); data.set(R.subarray(pos, pos + n), n);
+      const ad = new AudioData({ format: 'f32-planar', sampleRate: SR, numberOfFrames: n, numberOfChannels: 2, timestamp: Math.round(pos / SR * 1e6), data });
+      aenc.encode(ad); ad.close();
+      while (aenc.encodeQueueSize > 8) await sleep(5);
+    }
+    await aenc.flush(); aenc.close();
+  }
+
+  prog.textContent = '파일 마무리 중…';
+  bar.style.width = '95%';
+  await venc.flush(); venc.close();
+  if (encErr) throw encErr;
+  muxer.finalize();
+  const blob = new Blob([muxer.target.buffer], { type: 'video/mp4' });
+  return { blob, ext: 'mp4', used, skipped, diag,
+    info: `WebCodecs ${vcfg.codec}${acfg ? '+AAC' : ''} · ${nFrames}프레임 · ${(blob.size / 1e6).toFixed(1)}MB` };
+}
+
+/* ---------- 합치기: 예전 방식 (MediaRecorder, iOS 26 미만) ---------- */
+async function mergeRecorder(list, W, H, canvas, g, actx, bufs, titleLines, prog, bar) {
+  const cs = canvas.captureStream(30);
+  const vtrack = cs.getVideoTracks()[0];
+  const tracks = [...cs.getVideoTracks()];
+  let dest = null;
+  if (actx && bufs.some(b => b)) {
+    dest = actx.createMediaStreamDestination();
+    tracks.push(...dest.stream.getAudioTracks());
+  }
+  const rec = new MediaRecorder(new MediaStream(tracks), MIME ? { mimeType: MIME, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192000 } : undefined);
+  const chunks = [];
+  rec.ondataavailable = e => e.data && e.data.size && chunks.push(e.data);
+  const stopped = new Promise(r => rec.onstop = r);
+
+  const pool = [makeVideo(), makeVideo()];
+  let ci = 0;
+  let curOk = await prepare(pool[0], list[0]);
+  if (curOk) drawCover(g, pool[0], W, H);
+  // 녹화는 멈추지도 나눠 받지도 않음(pause/resume, start(1000) 모두 아이폰에서 문제)
+  rec.start();
+  let used = 0, skipped = 0;
+  const diag = [];
+  for (let i = 0; i < list.length; i++) {
+    prog.textContent = `합치는 중… ${i + 1} / ${list.length}\n화면을 끄지 말고, 다른 앱으로 가지 말고 기다려 주세요`;
+    bar.style.width = `${(i / list.length) * 100}%`;
+    const cur = pool[ci], nxt = pool[1 - ci];
+    const nextP = i + 1 < list.length ? prepare(nxt, list[i + 1]) : null;
+    if (curOk) {
+      const frames = await playSegment(cur, g, W, H, dest ? { ctx: actx, dest, buf: bufs[i] } : null);
+      diag.push(frames);
+      if (frames > 0) used++; else skipped++;
+    } else { diag.push('x'); skipped++; }
+    if (nextP) { curOk = await nextP; ci = 1 - ci; }
+  }
+  pool.forEach(releaseVideo);
+  if (!used) throw new Error('읽을 수 있는 클립이 하나도 없어요');
+
+  prog.textContent = '날짜 장면 녹화 중…';
+  const FADE = 300;
+  await new Promise(res => {
+    const t0 = performance.now();
+    let n = 0;
+    const tick = () => {
+      const el = performance.now() - t0;
+      let alpha = 1;
+      if (el < FADE) alpha = el / FADE; else if (el > TITLE_MS - FADE) alpha = Math.max(0, (TITLE_MS - el) / FADE);
+      drawTitleCard(g, W, H, titleLines, alpha);
+      markFrameChanged(g, W, H, n++);
+      if (el >= TITLE_MS) return res();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await sleep(100);
+  const trackInfo = vtrack ? `${vtrack.readyState}${vtrack.muted ? '·muted' : ''}` : '-';
+  rec.stop(); await stopped;
+  const blob = new Blob(chunks, { type: rec.mimeType || MIME || 'video/mp4' });
+  return { blob, ext: EXT, used, skipped, diag,
+    info: `녹화방식 · 영상트랙 ${trackInfo} · ${chunks.length}조각 ${(blob.size / 1e6).toFixed(1)}MB · ${MIME || '기본형식'}` };
+}
+
 $('startMake').onclick = async () => {
   busy = true; stopCam();
   acquireWakeLock();
-  let diag = [], trackInfo = '-', chunkInfo = '-';
+  let out = null, diagErr = '';
   // 오디오 컨텍스트는 버튼을 누른 순간(사용자 동작) 안에서 만들어야 iOS에서 동작함
   let actx = null;
   try {
@@ -482,96 +699,37 @@ $('startMake').onclick = async () => {
 
   try {
     const list = clips.slice(0, TARGET);
-    const cs = canvas.captureStream(30);
-    const vtrack = cs.getVideoTracks()[0];
-    const tracks = [...cs.getVideoTracks()];
-
+    const titleLines = [fmtDateTime(list[0].createdAt), `~ ${fmtDateTime(list[list.length - 1].createdAt)}`];
     // 각 클립의 소리 미리 풀어두기
-    let dest = null, bufs = [];
+    const bufs = [];
     if (actx) {
       prog.textContent = '소리 준비 중…';
-      dest = actx.createMediaStreamDestination();
       for (const c of list) {
         try { bufs.push(await actx.decodeAudioData(c.buf.slice(0))); }
         catch (e) { bufs.push(null); }   // 소리 없는 클립
       }
-      if (bufs.some(b => b)) tracks.push(...dest.stream.getAudioTracks());
-      else dest = null;
     }
-
-    const rec = new MediaRecorder(new MediaStream(tracks), MIME ? { mimeType: MIME, videoBitsPerSecond: 12e6, audioBitsPerSecond: 192000 } : undefined);
-    const chunks = [];
-    rec.ondataavailable = e => e.data && e.data.size && chunks.push(e.data);
-    const stopped = new Promise(r => rec.onstop = r);
-
-    // 재생기 2개를 번갈아 사용: 하나가 재생하는 동안 다른 하나에 다음 클립을 미리 읽고 시작 지점까지 맞춰 둠
-    const pool = [makeVideo(), makeVideo()];
-    let ci = 0;
-    let curOk = await prepare(pool[0], list[0]);
-    if (curOk) { drawCover(g, pool[0], W, H); pushFrame(); }
-    // 녹화는 끝날 때까지 멈추지도, 나눠 받지도 않음.
-    // 아이폰에서 pause/resume 반복이나 start(1000)처럼 나눠 받으면 화면은 멈추고 소리만 나는 영상이 만들어졌음(v15, v16에서 확인)
-    rec.start();
-
-    let used = 0, skipped = 0;
-    diag = [];
-    for (let i = 0; i < list.length; i++) {
-      prog.textContent = `합치는 중… ${i + 1} / ${list.length}\n화면을 끄지 말고, 다른 앱으로 가지 말고 기다려 주세요`;
-      bar.style.width = `${(i / list.length) * 100}%`;
-      const cur = pool[ci], nxt = pool[1 - ci];
-      const nextP = i + 1 < list.length ? prepare(nxt, list[i + 1]) : null;
-      if (curOk) {
-        const frames = await playSegment(cur, g, W, H, dest ? { ctx: actx, dest, buf: bufs[i] } : null);
-        diag.push(frames);
-        if (frames > 0) used++; else skipped++;
-      } else {
-        diag.push('x'); skipped++;
-      }
-      if (nextP) { curOk = await nextP; ci = 1 - ci; }
+    if (canUseWebCodecs()) {
+      try { out = await mergeWebCodecs(list, W, H, canvas, g, bufs, titleLines, prog, bar); }
+      catch (e) { diagErr = ` · WebCodecs 실패: ${e.message}`; out = null; }
     }
-    pool.forEach(releaseVideo);
-    if (!used) throw new Error('읽을 수 있는 클립이 하나도 없어요');
+    if (!out) out = await mergeRecorder(list, W, H, canvas, g, actx, bufs, titleLines, prog, bar);
 
-    const titleLines = [fmtDateTime(list[0].createdAt), `~ ${fmtDateTime(list[list.length - 1].createdAt)}`];
-    prog.textContent = '날짜 장면 녹화 중…';
-    const TITLE_FADE_MS = 300; // 나타나고 사라지는 데 걸리는 시간 — 나머지는 선명하게 유지
-    await new Promise(res => {
-      const t0 = performance.now();
-      let n = 0;
-      const tick = () => {
-        const elapsed = performance.now() - t0;
-        let alpha = 1;
-        if (elapsed < TITLE_FADE_MS) alpha = elapsed / TITLE_FADE_MS;
-        else if (elapsed > TITLE_MS - TITLE_FADE_MS) alpha = Math.max(0, (TITLE_MS - elapsed) / TITLE_FADE_MS);
-        drawTitleCard(g, W, H, titleLines, alpha);
-        markFrameChanged(g, W, H, n++); pushFrame();
-        if (elapsed >= TITLE_MS) return res();
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
-    });
-
-    await sleep(100);
-    trackInfo = vtrack ? `${vtrack.readyState}${vtrack.muted ? '·muted' : ''}` : '-';
-    rec.stop(); await stopped;
-    chunkInfo = `${chunks.length}조각 ${(chunks.reduce((a, c) => a + c.size, 0) / 1e6).toFixed(1)}MB`;
-
-    const blob = new Blob(chunks, { type: rec.mimeType || MIME || 'video/mp4' });
     const d = new Date();
-    const name = `roadmovie_${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.${EXT}`;
-    resultFile = new File([blob], name, { type: blob.type });
+    const name = `roadmovie_${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.${out.ext}`;
+    resultFile = new File([out.blob], name, { type: out.blob.type });
     bar.style.width = '100%';
-    prog.textContent = skipped ? `완성! (${used}개 클립 · 읽지 못한 ${skipped}개는 건너뜀)` : `완성! (${used}개 클립)`;
+    prog.textContent = out.skipped ? `완성! (${out.used}개 클립 · 읽지 못한 ${out.skipped}개는 건너뜀)` : `완성! (${out.used}개 클립)`;
     const rv = $('resultVideo');
     if (rv.src) URL.revokeObjectURL(rv.src);
-    rv.src = URL.createObjectURL(blob); rv.style.display = 'block';
+    rv.src = URL.createObjectURL(out.blob); rv.style.display = 'block';
     $('resultBtns').style.display = 'flex';
   } catch (e) {
     prog.textContent = '합치기에 실패했어요: ' + e.message;
     $('resultBtns').style.display = 'flex';
   }
   // 진단 정보: 클립별 새 화면 수(정상이면 25~30), x는 못 읽은 클립. 문제가 생기면 이 줄을 캡처해서 알려 주면 됨
-  $('diag').textContent = `진단 ${APP_VERSION} · 화면 수 [${diag.join(' ')}] · 영상트랙 ${trackInfo} · ${chunkInfo} · ${MIME || '기본형식'}`;
+  $('diag').textContent = `진단 ${APP_VERSION} · 화면 수 [${out ? out.diag.join(' ') : '-'}] · ${out ? out.info : '-'}${diagErr}`;
   if (actx) actx.close().catch(() => {});
   releaseWakeLock();
   busy = false;

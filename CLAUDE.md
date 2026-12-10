@@ -28,14 +28,19 @@
 - 외부 라이브러리는 꼭 필요할 때만, 무거운 것(ffmpeg.wasm 등)은 피한다.
 - 모든 UI 문구는 한국어.
 
-## 현재 구현 (index.html 한 파일, 약 530줄)
+## 현재 구현 (index.html + mp4-muxer.js)
 - 촬영: getUserMedia(후면 카메라 기본, 마이크 켜기/끄기 토글) → MediaRecorder로 1.3초 녹화(REC_MS) → IndexedDB 저장, 썸네일 jpeg 저장.
   - 촬영 버튼(#shutter)의 녹화 진행 링(SVG)은 top/left 50% + transform으로 버튼 중앙 정렬.
 - 클립 목록(#strip): 세로 모드는 8열 x 3줄 그리드(24칸). 가로 모드(@media orientation: landscape)는 헤더를 줄이고 가로 스크롤 한 줄로 바꿔 카메라 화면이 보이게 함.
-- 합치기($('startMake').onclick):
+- 합치기 방식 2가지($('startMake').onclick):
+  - WebCodecs 방식(mergeWebCodecs, iOS 26+): requestVideoFrameCallback으로 클립의 화면마다 mediaTime 기준 시각을 붙여 VideoEncoder에 넣음(실시간 녹화가 아니라 시간이 정확함).
+    날짜 장면은 화면을 한 장씩 만들어 넣음. 소리는 OfflineAudioContext로 영상과 같은 위치에 섞은 뒤 AudioEncoder(AAC, 48kHz 스테레오).
+    Safari AudioEncoder가 AAC 설정값(description)을 틀리게 주는 버그가 있어 aacConfig()로 직접 만든 값을 씀.
+    mp4-muxer.js(v5.2.2, MIT)는 저장소에 들어 있는 파일을 씀 — 외부 통신 없음.
+  - 녹화 방식(mergeRecorder, iOS 26 미만): 아래 설명대로 canvas.captureStream + MediaRecorder.
+- 녹화 방식 세부:
   - 각 클립을 <video>로 재생하며 canvas에 그리고, canvas.captureStream(30) + MediaRecorder로 다시 녹화.
   - 클립 앞 0.2초는 건너뛰고 1.0초만 사용(SKIP, SEG 상수).
-  - 클립 사이 로딩 동안은 rec.pause()/resume()으로 정지 화면이 끼지 않게 함.
   - 소리는 decodeAudioData로 미리 풀어서 AudioBufferSourceNode → MediaStreamDestination으로 섞음. AudioContext는 버튼 누른 순간 생성(iOS 제약).
   - 클립을 읽거나 재생하는 데 CLIP_TIMEOUT_MS(5초)를 넘기거나 손상된 클립은 건너뛰고, 완성 문구에 건너뛴 개수를 표시. 다 못 읽으면 실패 처리.
   - 24개가 다 안 모여도 확인창 후 지금 있는 클립만으로 합친다(clips.slice(0, TARGET)).
@@ -48,6 +53,9 @@
 - 출력 비율: 세로 1080x1920 / 가로 1920x1080 선택, cover 방식으로 잘라 맞춤.
 
 ## 작업 이력 (최신이 위)
+- v19: MediaRecorder로 만든 파일이 계속 중간에 멈춤(v17 진단: 클립 24개 모두 정상으로 그려지고 녹화기도 끝까지 live였는데도 멈춤) → WebCodecs 방식 추가.
+  클립 화면마다 정확한 시각을 붙여 VideoEncoder(H.264)에 넣고, 소리는 OfflineAudioContext로 미리 섞어 AudioEncoder(AAC)로, mp4-muxer로 묶음.
+  iOS 26 미만(AudioEncoder 없음)이면 예전 MediaRecorder 방식으로 자동 전환. 진단 줄에 어떤 방식이 쓰였는지 표시.
 - v18: 아이폰에서 진단 줄이 안 보임 → 노란 글씨로 키우고, 완성 화면(오버레이) 스크롤 가능·미리보기 높이 50vh로
 - v17: v16에서 오히려 3번째 클립부터 멈춤 → rec.start(1000)(나눠 받기)이 원인으로 보고 rec.start()로 되돌림, requestFrame 사용 중단
 - v16: v15 후에도 13번째에서 멈춤 → 녹화 pause/resume 반복이 원인으로 보고 녹화를 끝까지 멈추지 않게 변경, 다음 클립을 SKIP 위치까지 미리 맞춰 둠(prepare), requestFrame으로 새 화면 직접 알림, 완성 화면에 진단 줄(클립별 화면 수·영상트랙 상태·녹화 크기) 표시
