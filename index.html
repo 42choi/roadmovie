@@ -127,7 +127,7 @@
 </div>
 
 <!-- 합치기용 숨김 요소 -->
-<canvas id="canvas" style="display:none"></canvas>
+<canvas id="canvas" style="position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:0"></canvas>
 
 <script>
 const TARGET = 24;          // 모을 클립 수
@@ -136,7 +136,8 @@ const SKIP = 0.2;           // 각 클립 앞에서 잘라낼 시간(초) — �
 const SEG = 1.0;            // 최종 영상에 쓸 클립 길이(초)
 const TITLE_MS = 4000;      // 영상 맨 뒤 날짜 표시 장면 길이(ms)
 const CLIP_TIMEOUT_MS = 5000; // 클립 하나를 읽거나 재생할 때 기다리는 최대 시간 — 넘으면 그 클립은 건너뜀
-const APP_VERSION = 'v13';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
+const STALL_MS = 600;       // 재생 중 화면이 이 시간 넘게 멈춰 있으면 그 클립은 거기서 끝냄(멈춘 화면이 녹화되지 않게)
+const APP_VERSION = 'v14';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
 
 const $ = id => document.getElementById(id);
 const preview = $('preview'), camMsg = $('camMsg'), shutter = $('shutter'), ring = $('ring');
@@ -331,12 +332,21 @@ $('cancelMake').onclick = $('closeMake').onclick = () => {
   if (!busy) startCam();
 };
 
+// 다 쓴 <video>는 src를 비우고 load()해야 아이폰이 영상 디코더를 돌려줌.
+// 안 하면 클립이 쌓이다가 디코더가 바닥나서, 중간부터 화면이 멈춘 채로 녹화됨.
+function releaseVideo(v) {
+  if (!v) return;
+  try { v.pause(); } catch (e) {}
+  const url = v.src;
+  try { v.removeAttribute('src'); v.load(); } catch (e) {}
+  if (url) URL.revokeObjectURL(url);
+}
 function loadVideo(c) {
   return new Promise((res, rej) => {
     const v = document.createElement('video');
     v.muted = true; v.playsInline = true; v.preload = 'auto';
     v.setAttribute('playsinline', '');
-    const fail = msg => { clearTimeout(timer); if (v.src) URL.revokeObjectURL(v.src); rej(new Error(msg)); };
+    const fail = msg => { clearTimeout(timer); releaseVideo(v); rej(new Error(msg)); };
     const timer = setTimeout(() => fail('클립을 읽는 데 너무 오래 걸려요'), CLIP_TIMEOUT_MS);
     v.onloadeddata = () => { clearTimeout(timer); res(v); };
     v.onerror = () => fail('클립을 읽지 못했어요');
@@ -381,7 +391,7 @@ function markFrameChanged(g, W, H, n) {
 }
 function playSegment(v, g, W, H, rec, audio) {
   return new Promise(async res => {
-    let started = false, done = false, src = null;
+    let started = false, done = false, src = null, lastT = -1, lastMove = 0;
     const canPause = typeof rec.pause === 'function';
     // 재생이 멈추거나 끝 신호가 안 와도 일정 시간이 지나면 다음 클립으로 넘어감
     const guard = setTimeout(() => finish(), CLIP_TIMEOUT_MS);
@@ -394,7 +404,9 @@ function playSegment(v, g, W, H, rec, audio) {
     const tick = () => {
       if (done) return;
       drawCover(g, v, W, H);
-      const t = v.currentTime;
+      const t = v.currentTime, now = performance.now();
+      if (t !== lastT) { lastT = t; lastMove = now; }
+      else if (started && now - lastMove > STALL_MS) return finish();   // 재생이 멈춤 → 멈춘 화면을 더 녹화하지 않음
       if (!started && t >= SKIP) {
         started = true;
         if (canPause && rec.state === 'paused') rec.resume();
@@ -474,7 +486,7 @@ $('startMake').onclick = async () => {
       const nextP = i + 1 < list.length ? tryLoad(list[i + 1]) : null;
       if (cur) {
         await playSegment(cur, g, W, H, rec, dest ? { ctx: actx, dest, buf: bufs[i] } : null);
-        URL.revokeObjectURL(cur.src);
+        releaseVideo(cur);
         used++;
       } else {
         skipped++;
@@ -513,6 +525,7 @@ $('startMake').onclick = async () => {
     bar.style.width = '100%';
     prog.textContent = skipped ? `완성! (${used}개 클립 · 읽지 못한 ${skipped}개는 건너뜀)` : `완성! (${used}개 클립)`;
     const rv = $('resultVideo');
+    if (rv.src) URL.revokeObjectURL(rv.src);
     rv.src = URL.createObjectURL(blob); rv.style.display = 'block';
     $('resultBtns').style.display = 'flex';
   } catch (e) {
