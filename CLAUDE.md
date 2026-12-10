@@ -56,6 +56,7 @@
 - 출력 비율: 세로 1080x1920 / 가로 1920x1080 선택, cover 방식으로 잘라 맞춤.
 
 ## 작업 이력 (최신이 위)
+- v21: 카메라 앱 클립 썸네일이 안 보이던 문제 — seek만 하면 iOS가 화면을 안 그려서, 잠깐 재생 후 실제 화면(requestVideoFrameCallback)이 나오면 그림. 비어 있으면 다시 시도, 끝내 실패하면 📹 기본 썸네일
 - v20: "📹 카메라 앱으로 찍기" 버튼 추가 — 웹 카메라(getUserMedia)는 손떨림 보정이 안 되어서, 아이폰 기본 카메라(<input capture>)로 찍어 가져오는 방법을 추가. 가져온 영상은 가운데 1초(startAt)를 사용
 - v19: MediaRecorder로 만든 파일이 계속 중간에 멈춤(v17 진단: 클립 24개 모두 정상으로 그려지고 녹화기도 끝까지 live였는데도 멈춤) → WebCodecs 방식 추가.
   클립 화면마다 정확한 시각을 붙여 VideoEncoder(H.264)에 넣고, 소리는 OfflineAudioContext로 미리 섞어 AudioEncoder(AAC)로, mp4-muxer로 묶음.

@@ -147,7 +147,7 @@ const clipStart = c => (typeof c.startAt === 'number' ? c.startAt : SKIP);
 const TITLE_MS = 4000;      // 영상 맨 뒤 날짜 표시 장면 길이(ms)
 const CLIP_TIMEOUT_MS = 5000; // 클립 하나를 읽거나 재생할 때 기다리는 최대 시간 — 넘으면 그 클립은 건너뜀
 const STALL_MS = 600;       // 재생 중 화면이 이 시간 넘게 멈춰 있으면 그 클립은 거기서 끝냄(멈춘 화면이 녹화되지 않게)
-const APP_VERSION = 'v20';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
+const APP_VERSION = 'v21';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
 
 const $ = id => document.getElementById(id);
 const preview = $('preview'), camMsg = $('camMsg'), shutter = $('shutter'), ring = $('ring');
@@ -294,24 +294,61 @@ $('camAppBtn').onclick = () => {
   $('camInput').value = '';
   $('camInput').click();
 };
+// 그린 썸네일이 비어 있는지(전부 검거나 투명) 확인
+function isBlank(ctx, w, h) {
+  try {
+    const d = ctx.getImageData(0, 0, w, h).data;
+    for (let i = 0; i < d.length; i += 4 * 37) if (d[i + 3] > 0 && (d[i] > 8 || d[i + 1] > 8 || d[i + 2] > 8)) return false;
+    return true;
+  } catch (e) { return false; }
+}
+// 영상을 못 그렸을 때 쓰는 기본 썸네일
+function placeholderThumb() {
+  const c = document.createElement('canvas'); c.width = 90; c.height = 160;
+  const g = c.getContext('2d');
+  g.fillStyle = '#2c2c2e'; g.fillRect(0, 0, 90, 160);
+  g.font = '36px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('📹', 45, 80);
+  return c.toDataURL('image/jpeg', 0.7);
+}
 function probeImport(file) {
-  // 영상 길이를 읽고, 쓸 1초의 가운데 지점에서 썸네일을 만든다
+  // 영상 길이를 읽고, 쓸 1초의 가운데 지점에서 썸네일을 만든다.
+  // 아이폰 Safari는 이동(seek)만 하고 재생하지 않으면 화면이 안 그려질 때가 있어서, 잠깐 재생해 실제 화면이 나온 뒤 그린다.
   return new Promise((res, rej) => {
     const v = makeVideo(), url = URL.createObjectURL(file);
-    const timer = setTimeout(() => done(new Error('영상을 읽는 데 너무 오래 걸려요')), 15000);
-    const done = (err, val) => { clearTimeout(timer); try { v.removeAttribute('src'); v.load(); } catch (e) {} URL.revokeObjectURL(url); err ? rej(err) : res(val); };
+    let startAt = 0, finished = false;
+    const cleanup = () => { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} URL.revokeObjectURL(url); };
+    const done = (err, thumb) => {
+      if (finished) return; finished = true; clearTimeout(timer); cleanup();
+      err ? rej(err) : res({ startAt, thumb: thumb || placeholderThumb() });
+    };
+    // 길이는 알았는데 그림만 못 그렸으면 기본 썸네일로 저장
+    const timer = setTimeout(() => startAt ? done(null, null) : done(new Error('영상을 읽는 데 너무 오래 걸려요')), 15000);
+    let tries = 0;
+    const grab = () => {
+      if (finished) return;
+      const vw = v.videoWidth, vh = v.videoHeight;
+      if (vw && vh) {
+        const c = document.createElement('canvas'), h = 160, w = Math.round(h * vw / vh);
+        c.width = w; c.height = h;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(v, 0, 0, w, h);
+        if (!isBlank(ctx, w, h)) return done(null, c.toDataURL('image/jpeg', 0.7));
+      }
+      if (++tries > 20) return done(null, null);
+      if (typeof v.requestVideoFrameCallback === 'function') v.requestVideoFrameCallback(grab);
+      else setTimeout(grab, 50);
+    };
     v.onerror = () => done(new Error('이 영상은 열 수 없어요'));
     v.onloadedmetadata = () => {
       const dur = v.duration;
       if (!isFinite(dur) || dur <= 0) return done(new Error('영상 길이를 알 수 없어요'));
       // 가운데 1초. 아주 짧으면 앞에서부터
-      const startAt = dur > SEG + 2 * SKIP ? (dur - SEG) / 2 : Math.max(0, Math.min(SKIP, dur - SEG));
+      startAt = dur > SEG + 2 * SKIP ? (dur - SEG) / 2 : Math.max(0, Math.min(SKIP, dur - SEG));
       v.onseeked = () => {
-        const vw = v.videoWidth || 360, vh = v.videoHeight || 640;
-        const c = document.createElement('canvas'), h = 160, w = Math.round(h * vw / vh);
-        c.width = w; c.height = h;
-        c.getContext('2d').drawImage(v, 0, 0, w, h);
-        done(null, { startAt, thumb: c.toDataURL('image/jpeg', 0.7) });
+        v.onseeked = null;
+        if (typeof v.requestVideoFrameCallback === 'function') v.requestVideoFrameCallback(grab);
+        v.play().then(() => { if (typeof v.requestVideoFrameCallback !== 'function') setTimeout(grab, 100); })
+          .catch(() => setTimeout(grab, 100));
       };
       v.currentTime = Math.min(dur, startAt + SEG / 2);
     };
@@ -346,7 +383,7 @@ async function refresh() {
     const d = document.createElement('div'); d.className = 'slot';
     const c = clips[i];
     if (c) {
-      d.innerHTML = `<img src="${c.thumb}"><span>${i + 1}</span>`;
+      d.innerHTML = `<img src="${c.thumb || placeholderThumb()}"><span>${i + 1}</span>`;
       d.onclick = () => openClip(c, i);
     }
     strip.appendChild(d);
