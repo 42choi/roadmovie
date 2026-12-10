@@ -44,14 +44,15 @@
   #shutter svg { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%) rotate(-90deg); }
   #ring { stroke:var(--accent); stroke-width:4; fill:none; stroke-dasharray:239; stroke-dashoffset:239; }
   .overlay { position:fixed; inset:0; background:rgba(0,0,0,.92); display:none; flex-direction:column;
-    align-items:center; justify-content:center; padding:24px; gap:14px; z-index:10; }
+    align-items:center; justify-content:safe center; padding:24px; gap:14px; z-index:10;
+    overflow-y:auto; -webkit-overflow-scrolling:touch; }
   .overlay.show { display:flex; }
-  .overlay video { max-width:100%; max-height:60vh; border-radius:12px; background:#111; }
+  .overlay video { max-width:100%; max-height:50vh; border-radius:12px; background:#111; }
   .row { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
   .btn { padding:12px 20px; border-radius:12px; border:none; font-size:16px; background:var(--card); color:#fff; }
   .btn.primary { background:#0a84ff; }
   .btn.danger { background:var(--accent); }
-  #progText { font-size:15px; color:var(--dim); text-align:center; line-height:1.5; }
+  #progText { font-size:15px; color:var(--dim); text-align:center; line-height:1.5; white-space:pre-line; }
   #bar { width:80%; height:6px; background:var(--card); border-radius:3px; overflow:hidden; }
   #bar div { height:100%; width:0; background:#0a84ff; transition:width .2s; }
   .opt { display:flex; gap:8px; }
@@ -119,7 +120,7 @@
   </div>
   <div id="bar"><div></div></div>
   <div id="progText"></div>
-  <div id="diag" style="font-size:11px;color:#636366;text-align:center;word-break:break-all;max-width:90%"></div>
+  <div id="diag" style="font-size:13px;color:#ffd60a;text-align:center;word-break:break-all;max-width:95%;line-height:1.4"></div>
   <video id="resultVideo" playsinline controls style="display:none"></video>
   <div class="row" id="resultBtns" style="display:none">
     <button class="btn primary" id="saveBtn">사진 앱에 저장 / 공유</button>
@@ -138,7 +139,7 @@ const SEG = 1.0;            // 최종 영상에 쓸 클립 길이(초)
 const TITLE_MS = 4000;      // 영상 맨 뒤 날짜 표시 장면 길이(ms)
 const CLIP_TIMEOUT_MS = 5000; // 클립 하나를 읽거나 재생할 때 기다리는 최대 시간 — 넘으면 그 클립은 건너뜀
 const STALL_MS = 600;       // 재생 중 화면이 이 시간 넘게 멈춰 있으면 그 클립은 거기서 끝냄(멈춘 화면이 녹화되지 않게)
-const APP_VERSION = 'v17';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
+const APP_VERSION = 'v18';  // 고칠 때마다 올릴 것 — 아이폰에서 새 버전이 반영됐는지 확인용
 
 const $ = id => document.getElementById(id);
 const preview = $('preview'), camMsg = $('camMsg'), shutter = $('shutter'), ring = $('ring');
